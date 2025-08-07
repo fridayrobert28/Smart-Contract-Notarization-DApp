@@ -6,6 +6,10 @@
 (define-constant ERR_DOCUMENT_ALREADY_NOTARIZED (err u104))
 (define-constant ERR_BOTH_PARTIES_MUST_SIGN (err u105))
 
+(define-constant ERR_DOCUMENT_EXPIRED (err u106))
+(define-constant ERR_INVALID_EXPIRATION (err u107))
+(define-constant ERR_RENEWAL_NOT_ALLOWED (err u108))
+
 (define-map documents
   { document-id: uint }
   { 
@@ -198,5 +202,122 @@
       acc
     )
     acc
+  )
+)
+
+(define-map document-expiration
+  { document-id: uint }
+  { 
+    expires-at: (optional uint),
+    renewable: bool,
+    renewal-period: uint,
+    auto-renew: bool
+  }
+)
+
+(define-map renewal-history
+  { document-id: uint, renewal-count: uint }
+  {
+    renewed-at: uint,
+    renewed-by: principal,
+    previous-expiry: uint,
+    new-expiry: uint
+  }
+)
+
+(define-data-var global-renewal-count uint u0)
+
+(define-public (set-document-expiration (document-id uint) (expires-at (optional uint)) (renewable bool) (renewal-period uint))
+  (let ((document (unwrap! (map-get? documents { document-id: document-id }) ERR_DOCUMENT_NOT_FOUND)))
+    (asserts! (or (is-eq tx-sender (get party-a document)) (is-eq tx-sender (get party-b document))) ERR_UNAUTHORIZED)
+    (asserts! (not (get notarized document)) ERR_DOCUMENT_ALREADY_NOTARIZED)
+    (asserts! (match expires-at exp (> exp stacks-block-height) true) ERR_INVALID_EXPIRATION)
+    
+    (map-set document-expiration
+      { document-id: document-id }
+      {
+        expires-at: expires-at,
+        renewable: renewable,
+        renewal-period: renewal-period,
+        auto-renew: false
+      }
+    )
+    (ok true)
+  )
+)
+
+(define-public (renew-document (document-id uint))
+  (let ((document (unwrap! (map-get? documents { document-id: document-id }) ERR_DOCUMENT_NOT_FOUND))
+        (expiry-info (unwrap! (map-get? document-expiration { document-id: document-id }) ERR_DOCUMENT_NOT_FOUND)))
+    (asserts! (get notarized document) ERR_BOTH_PARTIES_MUST_SIGN)
+    (asserts! (or (is-eq tx-sender (get party-a document)) (is-eq tx-sender (get party-b document))) ERR_UNAUTHORIZED)
+    (asserts! (get renewable expiry-info) ERR_RENEWAL_NOT_ALLOWED)
+    
+    (let ((current-expiry (unwrap! (get expires-at expiry-info) ERR_INVALID_EXPIRATION))
+          (renewal-period (get renewal-period expiry-info))
+          (new-expiry (+ current-expiry renewal-period))
+          (renewal-count (var-get global-renewal-count)))
+      
+      (map-set document-expiration
+        { document-id: document-id }
+        (merge expiry-info { expires-at: (some new-expiry) })
+      )
+      
+      (map-set renewal-history
+        { document-id: document-id, renewal-count: renewal-count }
+        {
+          renewed-at: stacks-block-height,
+          renewed-by: tx-sender,
+          previous-expiry: current-expiry,
+          new-expiry: new-expiry
+        }
+      )
+      
+      (var-set global-renewal-count (+ renewal-count u1))
+      (ok new-expiry)
+    )
+  )
+)
+
+(define-read-only (is-document-expired (document-id uint))
+  (match (map-get? document-expiration { document-id: document-id })
+    expiry-info (match (get expires-at expiry-info)
+      expires-at (>= stacks-block-height expires-at)
+      false
+    )
+    false
+  )
+)
+
+(define-read-only (get-document-expiration-info (document-id uint))
+  (map-get? document-expiration { document-id: document-id })
+)
+
+(define-read-only (get-renewal-history (document-id uint) (renewal-count uint))
+  (map-get? renewal-history { document-id: document-id, renewal-count: renewal-count })
+)
+
+(define-read-only (get-expiring-documents (within-blocks uint))
+  (let ((target-block (+ stacks-block-height within-blocks)))
+    (fold check-expiring-document 
+      (list u1 u2 u3 u4 u5 u6 u7 u8 u9 u10 u11 u12 u13 u14 u15 u16 u17 u18 u19 u20) 
+      (tuple (target-block target-block) (results (list)))
+    )
+  )
+)
+
+(define-private (check-expiring-document (doc-id uint) (acc (tuple (target-block uint) (results (list 20 uint)))))
+  (let ((target-block (get target-block acc))
+        (results (get results acc)))
+    (match (map-get? document-expiration { document-id: doc-id })
+      expiry-info (match (get expires-at expiry-info)
+        expires-at (if (and (<= expires-at target-block) (>= expires-at stacks-block-height))
+          (tuple (target-block target-block) (results (unwrap-panic (as-max-len? (append results doc-id) u20))))
+          acc
+        )
+        acc
+      )
+      acc
+    )
   )
 )
