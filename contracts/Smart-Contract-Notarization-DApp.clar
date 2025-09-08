@@ -10,6 +10,11 @@
 (define-constant ERR_INVALID_EXPIRATION (err u107))
 (define-constant ERR_RENEWAL_NOT_ALLOWED (err u108))
 
+(define-constant ERR_VERSION_NOT_FOUND (err u109))
+(define-constant ERR_INVALID_VERSION (err u110))
+(define-constant ERR_VERSION_LOCKED (err u111))
+
+
 (define-map documents
   { document-id: uint }
   { 
@@ -320,4 +325,110 @@
       acc
     )
   )
+)
+
+(define-map document-versions
+  { document-id: uint, version-id: uint }
+  {
+    hash: (buff 32),
+    title: (string-ascii 100),
+    created-at: uint,
+    created-by: principal,
+    parent-version: (optional uint),
+    is-current: bool,
+    locked: bool
+  }
+)
+
+(define-map version-metadata
+  { document-id: uint }
+  {
+    current-version: uint,
+    total-versions: uint,
+    version-history: (list 10 uint)
+  }
+)
+
+(define-public (create-document-version (document-id uint) (hash (buff 32)) (title (string-ascii 100)))
+  (let ((document (unwrap! (map-get? documents { document-id: document-id }) ERR_DOCUMENT_NOT_FOUND))
+        (metadata (default-to { current-version: u0, total-versions: u0, version-history: (list) }
+                               (map-get? version-metadata { document-id: document-id }))))
+    (asserts! (or (is-eq tx-sender (get party-a document)) (is-eq tx-sender (get party-b document))) ERR_UNAUTHORIZED)
+    (asserts! (not (get notarized document)) ERR_DOCUMENT_ALREADY_NOTARIZED)
+    
+    (let ((new-version (+ (get total-versions metadata) u1))
+          (current-version (get current-version metadata)))
+      
+      (if (> current-version u0)
+        (map-set document-versions
+          { document-id: document-id, version-id: current-version }
+          (merge (unwrap-panic (map-get? document-versions { document-id: document-id, version-id: current-version }))
+                 { is-current: false }))
+        true)
+      
+      (map-set document-versions
+        { document-id: document-id, version-id: new-version }
+        {
+          hash: hash,
+          title: title,
+          created-at: stacks-block-height,
+          created-by: tx-sender,
+          parent-version: (if (> current-version u0) (some current-version) none),
+          is-current: true,
+          locked: false
+        })
+      
+      (map-set version-metadata
+        { document-id: document-id }
+        {
+          current-version: new-version,
+          total-versions: new-version,
+          version-history: (unwrap-panic (as-max-len? (append (get version-history metadata) new-version) u10))
+        })
+      
+      (ok new-version)
+    )
+  )
+)
+
+(define-public (rollback-to-version (document-id uint) (target-version uint))
+  (let ((document (unwrap! (map-get? documents { document-id: document-id }) ERR_DOCUMENT_NOT_FOUND))
+        (target (unwrap! (map-get? document-versions { document-id: document-id, version-id: target-version }) ERR_VERSION_NOT_FOUND))
+        (metadata (unwrap! (map-get? version-metadata { document-id: document-id }) ERR_VERSION_NOT_FOUND)))
+    (asserts! (or (is-eq tx-sender (get party-a document)) (is-eq tx-sender (get party-b document))) ERR_UNAUTHORIZED)
+    (asserts! (not (get notarized document)) ERR_DOCUMENT_ALREADY_NOTARIZED)
+    (asserts! (not (get locked target)) ERR_VERSION_LOCKED)
+    
+    (let ((current-version (get current-version metadata)))
+      (map-set document-versions
+        { document-id: document-id, version-id: current-version }
+        (merge (unwrap-panic (map-get? document-versions { document-id: document-id, version-id: current-version }))
+               { is-current: false }))
+      
+      (map-set document-versions
+        { document-id: document-id, version-id: target-version }
+        (merge target { is-current: true }))
+      
+      (map-set version-metadata
+        { document-id: document-id }
+        (merge metadata { current-version: target-version }))
+      
+      (ok target-version)
+    )
+  )
+)
+
+(define-read-only (get-document-version (document-id uint) (version-id uint))
+  (map-get? document-versions { document-id: document-id, version-id: version-id })
+)
+
+(define-read-only (get-current-version (document-id uint))
+  (match (map-get? version-metadata { document-id: document-id })
+    metadata (map-get? document-versions { document-id: document-id, version-id: (get current-version metadata) })
+    none
+  )
+)
+
+(define-read-only (get-version-history (document-id uint))
+  (map-get? version-metadata { document-id: document-id })
 )
